@@ -16,18 +16,19 @@ from glob import glob
 
 import os, random, cv2, argparse
 from hparams import hparams, get_image_list
+print(f"Current batch size: {hparams.batch_size}")
 
 parser = argparse.ArgumentParser(description='Code to train the Wav2Lip model without the visual quality discriminator')
 
 parser.add_argument("--data_root", help="Root folder of the preprocessed LRS2 dataset", required=True, type=str)
 
 parser.add_argument('--checkpoint_dir', help='Save checkpoints to this directory', required=True, type=str)
-parser.add_argument('--syncnet_checkpoint_path', help='Load the pre-trained Expert discriminator', required=True, type=str)
+
+parser.add_argument('--syncnet_checkpoint_path', help='Load the pre-trained Expert discriminator', default=None, type=str)
 
 parser.add_argument('--checkpoint_path', help='Resume from this checkpoint', default=None, type=str)
 
 args = parser.parse_args()
-
 
 global_step = 0
 global_epoch = 0
@@ -39,15 +40,14 @@ syncnet_mel_step_size = 16
 
 class Dataset(object):
     def __init__(self, split):
-        self.all_videos = get_image_list(args.data_root, split)
+        self.all_videos = [v for v in get_image_list(args.data_root, split) if os.path.getsize(join(v, 'audio.wav')) > 100]
 
     def get_frame_id(self, frame):
-        return int(basename(frame).split('.')[0])
+        return int(os.path.basename(frame).split('.')[0])
 
     def get_window(self, start_frame):
         start_id = self.get_frame_id(start_frame)
         vidname = dirname(start_frame)
-
         window_fnames = []
         for frame_id in range(start_id, start_id + syncnet_T):
             frame = join(vidname, '{}.jpg'.format(frame_id))
@@ -57,7 +57,8 @@ class Dataset(object):
         return window_fnames
 
     def read_window(self, window_fnames):
-        if window_fnames is None: return None
+        if window_fnames is None:
+            return None
         window = []
         for fname in window_fnames:
             img = cv2.imread(fname)
@@ -67,62 +68,57 @@ class Dataset(object):
                 img = cv2.resize(img, (hparams.img_size, hparams.img_size))
             except Exception as e:
                 return None
-
             window.append(img)
-
         return window
 
     def crop_audio_window(self, spec, start_frame):
         if type(start_frame) == int:
             start_frame_num = start_frame
         else:
-            start_frame_num = self.get_frame_id(start_frame) # 0-indexing ---> 1-indexing
+            start_frame_num = self.get_frame_id(start_frame)
         start_idx = int(80. * (start_frame_num / float(hparams.fps)))
         
         end_idx = start_idx + syncnet_mel_step_size
-
         return spec[start_idx : end_idx, :]
-
+    
     def get_segmented_mels(self, spec, start_frame):
         mels = []
-        assert syncnet_T == 5
-        start_frame_num = self.get_frame_id(start_frame) + 1 # 0-indexing ---> 1-indexing
-        if start_frame_num - 2 < 0: return None
-        for i in range(start_frame_num, start_frame_num + syncnet_T):
-            m = self.crop_audio_window(spec, i - 2)
+        start_frame_num = self.get_frame_id(start_frame)
+        for i in range(syncnet_T):
+            m = self.crop_audio_window(spec.copy(), start_frame_num - 2 + i)
             if m.shape[0] != syncnet_mel_step_size:
                 return None
             mels.append(m.T)
-
-        mels = np.asarray(mels)
-
+        mels = np.asarray(mels) 
         return mels
 
     def prepare_window(self, window):
-        # 3 x T x H x W
         x = np.asarray(window) / 255.
         x = np.transpose(x, (3, 0, 1, 2))
-
         return x
 
     def __len__(self):
         return len(self.all_videos)
 
     def __getitem__(self, idx):
-        while 1:
+        while True:
             idx = random.randint(0, len(self.all_videos) - 1)
             vidname = self.all_videos[idx]
-            img_names = list(glob(join(vidname, '*.jpg')))
-            if len(img_names) <= 3 * syncnet_T:
+            img_names = sorted(glob(join(vidname, '*.jpg')), key=lambda x: int(os.path.basename(x).split('.')[0]))
+            
+            if len(img_names) < 3 * syncnet_T:
                 continue
             
-            img_name = random.choice(img_names)
+            start_frame_index = random.randint(2, len(img_names) - 3)
+            img_name = img_names[start_frame_index]
+            
             wrong_img_name = random.choice(img_names)
             while wrong_img_name == img_name:
                 wrong_img_name = random.choice(img_names)
 
             window_fnames = self.get_window(img_name)
             wrong_window_fnames = self.get_window(wrong_img_name)
+            
             if window_fnames is None or wrong_window_fnames is None:
                 continue
 
@@ -137,9 +133,9 @@ class Dataset(object):
             try:
                 wavpath = join(vidname, "audio.wav")
                 wav = audio.load_wav(wavpath, hparams.sample_rate)
-
                 orig_mel = audio.melspectrogram(wav).T
             except Exception as e:
+                print(f"Error loading audio for {vidname}: {e}")
                 continue
 
             mel = self.crop_audio_window(orig_mel.copy(), img_name)
@@ -149,6 +145,7 @@ class Dataset(object):
 
             indiv_mels = self.get_segmented_mels(orig_mel.copy(), img_name)
             if indiv_mels is None: continue
+            if indiv_mels.shape[0] != syncnet_T: continue
 
             window = self.prepare_window(window)
             y = window.copy()
@@ -163,6 +160,7 @@ class Dataset(object):
             y = torch.FloatTensor(y)
             return x, indiv_mels, mel, y
 
+# --- Moved save_sample_images to here ---
 def save_sample_images(x, g, gt, global_step, checkpoint_dir):
     x = (x.detach().cpu().numpy().transpose(0, 2, 3, 4, 1) * 255.).astype(np.uint8)
     g = (g.detach().cpu().numpy().transpose(0, 2, 3, 4, 1) * 255.).astype(np.uint8)
@@ -247,18 +245,22 @@ def train(device, model, train_data_loader, test_data_loader, optimizer,
                     model, optimizer, global_step, checkpoint_dir, global_epoch)
 
             if global_step == 1 or global_step % hparams.eval_interval == 0:
-                with torch.no_grad():
-                    average_sync_loss = eval_model(test_data_loader, global_step, device, model, checkpoint_dir)
+                # --- The fix is here ---
+                if len(test_data_loader.dataset) > 1:
+                    with torch.no_grad():
+                        average_sync_loss = eval_model(test_data_loader, global_step, device, model, checkpoint_dir)
 
-                    if average_sync_loss < .75:
-                        hparams.set_hparam('syncnet_wt', 0.01) # without image GAN a lesser weight is sufficient
+                        if average_sync_loss < .75:
+                            hparams.set_hparam('syncnet_wt', 0.01)
+                else:
+                    print("Skipping evaluation due to small test dataset size.")
+                # --- End of fix ---
 
             prog_bar.set_description('L1: {}, Sync Loss: {}'.format(running_l1_loss / (step + 1),
                                                                     running_sync_loss / (step + 1)))
 
         global_epoch += 1
         
-
 def eval_model(test_data_loader, global_step, device, model, checkpoint_dir):
     eval_steps = 700
     print('Evaluating for {} steps'.format(eval_steps))
@@ -348,7 +350,7 @@ if __name__ == "__main__":
 
     test_data_loader = data_utils.DataLoader(
         test_dataset, batch_size=hparams.batch_size,
-        num_workers=4)
+        num_workers=hparams.num_workers)
 
     device = torch.device("cuda" if use_cuda else "cpu")
 
@@ -361,8 +363,9 @@ if __name__ == "__main__":
 
     if args.checkpoint_path is not None:
         load_checkpoint(args.checkpoint_path, model, optimizer, reset_optimizer=False)
-        
-    load_checkpoint(args.syncnet_checkpoint_path, syncnet, None, reset_optimizer=True, overwrite_global_states=False)
+
+    if args.syncnet_checkpoint_path is not None: # This is the change you need to make
+        load_checkpoint(args.syncnet_checkpoint_path, syncnet, None, reset_optimizer=True, overwrite_global_states=False)
 
     if not os.path.exists(checkpoint_dir):
         os.mkdir(checkpoint_dir)

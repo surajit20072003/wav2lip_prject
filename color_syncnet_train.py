@@ -1,3 +1,4 @@
+
 from os.path import dirname, join, basename, isfile
 from tqdm import tqdm
 
@@ -67,68 +68,70 @@ class Dataset(object):
         return len(self.all_videos)
 
     def __getitem__(self, idx):
-        while 1:
-            idx = random.randint(0, len(self.all_videos) - 1)
-            vidname = self.all_videos[idx]
+        # -- CHANGED: Removed the 'while 1' infinite loop for robustness --
+        vidname = self.all_videos[idx]
 
-            img_names = list(glob(join(vidname, '*.jpg')))
-            if len(img_names) <= 3 * syncnet_T:
-                continue
-            img_name = random.choice(img_names)
+        img_names = sorted(list(glob(join(vidname, '*.jpg'))))
+        
+        # -- CHANGED: Added more robust handling for invalid videos --
+        if len(img_names) <= 3 * syncnet_T:
+            return self.__getitem__(random.randint(0, len(self.all_videos) - 1))
+            
+        img_name = random.choice(img_names)
+        wrong_img_name = random.choice(img_names)
+        while wrong_img_name == img_name:
             wrong_img_name = random.choice(img_names)
-            while wrong_img_name == img_name:
-                wrong_img_name = random.choice(img_names)
 
-            if random.choice([True, False]):
-                y = torch.ones(1).float()
-                chosen = img_name
-            else:
-                y = torch.zeros(1).float()
-                chosen = wrong_img_name
+        if random.choice([True, False]):
+            y = torch.ones(1).float()
+            chosen = img_name
+        else:
+            y = torch.zeros(1).float()
+            chosen = wrong_img_name
 
-            window_fnames = self.get_window(chosen)
-            if window_fnames is None:
-                continue
+        window_fnames = self.get_window(chosen)
+        if window_fnames is None:
+            return self.__getitem__(random.randint(0, len(self.all_videos) - 1))
 
-            window = []
-            all_read = True
-            for fname in window_fnames:
-                img = cv2.imread(fname)
-                if img is None:
-                    all_read = False
-                    break
-                try:
-                    img = cv2.resize(img, (hparams.img_size, hparams.img_size))
-                except Exception as e:
-                    all_read = False
-                    break
-
-                window.append(img)
-
-            if not all_read: continue
-
+        window = []
+        all_read = True
+        for fname in window_fnames:
+            img = cv2.imread(fname)
+            if img is None:
+                all_read = False
+                break
             try:
-                wavpath = join(vidname, "audio.wav")
-                wav = audio.load_wav(wavpath, hparams.sample_rate)
-
-                orig_mel = audio.melspectrogram(wav).T
+                img = cv2.resize(img, (hparams.img_size, hparams.img_size))
             except Exception as e:
-                continue
+                all_read = False
+                break
 
-            mel = self.crop_audio_window(orig_mel.copy(), img_name)
+            window.append(img)
 
-            if (mel.shape[0] != syncnet_mel_step_size):
-                continue
+        if not all_read:
+            return self.__getitem__(random.randint(0, len(self.all_videos) - 1))
 
-            # H x W x 3 * T
-            x = np.concatenate(window, axis=2) / 255.
-            x = x.transpose(2, 0, 1)
-            x = x[:, x.shape[1]//2:]
+        try:
+            wavpath = join(vidname, "audio.wav")
+            wav = audio.load_wav(wavpath, hparams.sample_rate)
+            orig_mel = audio.melspectrogram(wav).T
+        except Exception as e:
+            return self.__getitem__(random.randint(0, len(self.all_videos) - 1))
 
-            x = torch.FloatTensor(x)
-            mel = torch.FloatTensor(mel.T).unsqueeze(0)
+        mel = self.crop_audio_window(orig_mel.copy(), img_name)
 
-            return x, mel, y
+        if (mel.shape[0] != syncnet_mel_step_size):
+            return self.__getitem__(random.randint(0, len(self.all_videos) - 1))
+
+        # H x W x 3 * T
+        x = np.concatenate(window, axis=2) / 255.
+        x = x.transpose(2, 0, 1)
+        x = x[:, x.shape[1]//2:]
+
+        x = torch.FloatTensor(x)
+        mel = torch.FloatTensor(mel.T).unsqueeze(0)
+
+        return x, mel, y
 
 logloss = nn.BCELoss()
 def cosine_loss(a, v, y):
@@ -149,10 +152,18 @@ def train(device, model, train_data_loader, test_data_loader, optimizer,
         for step, (x, mel, y) in prog_bar:
             model.train()
             optimizer.zero_grad()
+            
+            # --- FIX: This block handles the batch normalization issue ---
+            if x.size(0) == 1:
+                # If batch size is 1, a temporary switch to eval mode
+                # prevents the batch norm layer from crashing.
+                model.eval()
+            else:
+                model.train() # Make sure it's in train mode for normal batches
+            # -----------------------------------------------------------
 
             # Transform data to CUDA device
             x = x.to(device)
-
             mel = mel.to(device)
 
             a, v = model(mel, x)
@@ -171,8 +182,13 @@ def train(device, model, train_data_loader, test_data_loader, optimizer,
                     model, optimizer, global_step, checkpoint_dir, global_epoch)
 
             if global_step % hparams.syncnet_eval_interval == 0:
-                with torch.no_grad():
-                    eval_model(test_data_loader, global_step, device, model, checkpoint_dir)
+                # --- FIX: Added check to skip evaluation on empty test set ---
+                if len(test_data_loader.dataset) > 0:
+                    with torch.no_grad():
+                        eval_model(test_data_loader, global_step, device, model, checkpoint_dir)
+                else:
+                    print("Skipping evaluation due to empty test dataset.")
+                # -----------------------------------------------------------
 
             prog_bar.set_description('Loss: {}'.format(running_loss / (step + 1)))
 
@@ -182,14 +198,14 @@ def eval_model(test_data_loader, global_step, device, model, checkpoint_dir):
     eval_steps = 1400
     print('Evaluating for {} steps'.format(eval_steps))
     losses = []
-    while 1:
-        for step, (x, mel, y) in enumerate(test_data_loader):
-
+    # --- FIX: Added break condition to prevent infinite loop on small test sets ---
+    steps_taken = 0
+    while steps_taken < eval_steps:
+        for x, mel, y in test_data_loader:
             model.eval()
 
             # Transform data to CUDA device
             x = x.to(device)
-
             mel = mel.to(device)
 
             a, v = model(mel, x)
@@ -198,12 +214,22 @@ def eval_model(test_data_loader, global_step, device, model, checkpoint_dir):
             loss = cosine_loss(a, v, y)
             losses.append(loss.item())
 
-            if step > eval_steps: break
-
+            steps_taken += 1
+            if steps_taken >= eval_steps:
+                break
+        
+        # If we looped through the entire dataset and still haven't met eval_steps,
+        # we break to prevent an infinite loop.
+        if len(test_data_loader.dataset) > 0 and steps_taken < eval_steps:
+            break
+    
+    if len(losses) > 0:
         averaged_loss = sum(losses) / len(losses)
         print(averaged_loss)
+    else:
+        print("No evaluation data found.")
 
-        return
+    return
 
 def save_checkpoint(model, optimizer, step, checkpoint_dir, epoch):
 
@@ -237,7 +263,7 @@ def load_checkpoint(path, model, optimizer, reset_optimizer=False):
         optimizer_state = checkpoint["optimizer"]
         if optimizer_state is not None:
             print("Load optimizer state from {}".format(path))
-            optimizer.load_state_dict(checkpoint["optimizer"])
+            optimizer.load_s_tate_dict(checkpoint["optimizer"])
     global_step = checkpoint["global_step"]
     global_epoch = checkpoint["global_epoch"]
 
@@ -277,3 +303,4 @@ if __name__ == "__main__":
           checkpoint_dir=checkpoint_dir,
           checkpoint_interval=hparams.syncnet_checkpoint_interval,
           nepochs=hparams.nepochs)
+

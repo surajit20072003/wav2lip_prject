@@ -1,7 +1,7 @@
+
 import librosa
 import librosa.filters
 import numpy as np
-# import tensorflow as tf
 from scipy import signal
 from scipy.io import wavfile
 from hparams import hparams as hp
@@ -11,7 +11,6 @@ def load_wav(path, sr):
 
 def save_wav(wav, path, sr):
     wav *= 32767 / max(0.01, np.max(np.abs(wav)))
-    #proposed by @dsmiller
     wavfile.write(path, sr, wav.astype(np.int16))
 
 def save_wavenet_wav(wav, path, sr):
@@ -42,13 +41,11 @@ def linearspectrogram(wav):
         return _normalize(S)
     return S
 
-def melspectrogram(wav):
-    D = _stft(preemphasis(wav, hp.preemphasis, hp.preemphasize))
-    S = _amp_to_db(_linear_to_mel(np.abs(D))) - hp.ref_level_db
-    
-    if hp.signal_normalization:
-        return _normalize(S)
-    return S
+# Corrected melspectrogram function
+def melspectrogram(y):
+    D = librosa.stft(y=y, n_fft=hp.n_fft, hop_length=get_hop_size(), win_length=hp.win_size)
+    S = _linear_to_mel(np.abs(D))
+    return _normalize(S)
 
 def _lws_processor():
     import lws
@@ -56,7 +53,7 @@ def _lws_processor():
 
 def _stft(y):
     if hp.use_lws:
-        return _lws_processor(hp).stft(y).T
+        return _lws_processor().stft(y).T
     else:
         return librosa.stft(y=y, n_fft=hp.n_fft, hop_length=get_hop_size(), win_length=hp.win_size)
 
@@ -71,7 +68,6 @@ def num_frames(length, fsize, fshift):
     else:
         M = (length + pad * 2 - fsize) // fshift + 2
     return M
-
 
 def pad_lr(x, fsize, fshift):
     """Compute left and right padding
